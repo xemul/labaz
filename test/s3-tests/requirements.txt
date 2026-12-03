@@ -1,0 +1,8 @@
+# What run.py and the tests import, beyond pytest. boto3 is pinned because
+# what the tests send depends on its defaults (checksums, for one), and with
+# it botocore and awscrt.
+boto3[crt]==1.44.17
+isodate
+munch
+pytest-timeout
+pytz

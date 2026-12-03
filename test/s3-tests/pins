@@ -1,0 +1,5 @@
+# What fetch.sh fetches. Sourced by it.
+
+# s3-tests lives in ceph's tree, in src/test/rgw/s3-tests. The repository it
+# used to have, ceph/s3-tests, is archived.
+CEPH_COMMIT=caaba768a0cd9a95ed960a82f59d555a1e57cc20

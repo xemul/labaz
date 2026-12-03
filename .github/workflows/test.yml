@@ -105,3 +105,38 @@ jobs:
         with:
           name: aws-sdk-cpp-logs-${{ runner.arch }}
           path: ${{ runner.temp }}/output
+
+  # ceph's s3-tests against the s3 facade; see test/s3-tests/README.md.
+  s3-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    container: docker.io/scylladb/scylla-toolchain:fedora-44-20261015
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          dnf install -y pugixml-devel
+          python3 -m pip install -r test/s3-tests/requirements.txt
+
+      - name: Build
+        run: |
+          cmake --preset dev
+          ninja -C build/dev labaz
+
+      - name: Test
+        run: |
+          test/s3-tests/fetch.sh "$RUNNER_TEMP/tests"
+          test/s3-tests/run.py --labaz build/dev/labaz --tests "$RUNNER_TEMP/tests" --output "$RUNNER_TEMP/output"
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: s3-tests-logs-${{ matrix.runner }}
+          path: ${{ runner.temp }}/output
