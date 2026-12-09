@@ -7,7 +7,10 @@
 
 #include "gcs/gcs_facade.hh"
 
+#include <algorithm>
+#include <cctype>
 #include <charconv>
+#include <random>
 #include <ranges>
 
 #include <fmt/format.h>
@@ -484,6 +487,114 @@ static void write_bucket(json_writer& w, const request& req, std::string_view bu
 }
 
 //
+// Batch requests
+//
+
+// GCS runs at most this many calls of one batch request.
+static constexpr size_t max_batch_calls = 100;
+
+static bool iequals(std::string_view a, std::string_view b) {
+    return std::ranges::equal(a, b, [] (unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+}
+
+// Takes the next line off `s`, which may end with CRLF or LF alone.
+static std::string_view next_line(std::string_view& s) {
+    auto eol = s.find('\n');
+    auto line = s.substr(0, eol);
+    s.remove_prefix(eol == std::string_view::npos ? s.size() : eol + 1);
+    if (line.ends_with('\r')) {
+        line.remove_suffix(1);
+    }
+    return line;
+}
+
+static std::string_view trim(std::string_view s) {
+    auto b = s.find_first_not_of(" \t");
+    return b == std::string_view::npos ? std::string_view() : s.substr(b, s.find_last_not_of(" \t") - b + 1);
+}
+
+// Takes the header lines up to an empty one off `s`.
+static std::vector<std::pair<sstring, sstring>> next_headers(std::string_view& s) {
+    std::vector<std::pair<sstring, sstring>> headers;
+    while (!s.empty()) {
+        auto line = next_line(s);
+        if (line.empty()) {
+            break;
+        }
+        auto colon = line.find(':');
+        if (colon == std::string_view::npos) {
+            throw invalid(fmt::format("Invalid header in a batch request: {}", line));
+        }
+        headers.emplace_back(sstring(trim(line.substr(0, colon))), sstring(trim(line.substr(colon + 1))));
+    }
+    return headers;
+}
+
+// The boundary of a multipart/mixed Content-Type, unquoted.
+static std::optional<std::string_view> mixed_boundary(std::string_view content_type) {
+    auto semi = content_type.find(';');
+    if (!iequals(trim(content_type.substr(0, semi)), "multipart/mixed")) {
+        return std::nullopt;
+    }
+    while (semi != std::string_view::npos) {
+        content_type.remove_prefix(semi + 1);
+        semi = content_type.find(';');
+        auto param = trim(content_type.substr(0, semi));
+        if (auto eq = param.find('='); eq != std::string_view::npos && iequals(trim(param.substr(0, eq)), "boundary")) {
+            auto value = trim(param.substr(eq + 1));
+            if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+                value = value.substr(1, value.size() - 2);
+            }
+            if (!value.empty()) {
+                return value;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// The parts of a multipart body, each without the line ending that precedes
+// the next boundary.
+static std::vector<std::string_view> multipart_parts(std::string_view body, std::string_view boundary) {
+    auto delimiter = fmt::format("--{}", boundary);
+    std::vector<std::string_view> parts;
+    std::optional<std::string_view> part;
+    while (!body.empty()) {
+        auto line_start = body;
+        auto line = next_line(body);
+        if (!line.starts_with(delimiter)) {
+            continue;
+        }
+        if (part) {
+            auto p = part->substr(0, line_start.data() - part->data());
+            if (p.ends_with('\n')) {
+                p.remove_suffix(1);
+            }
+            if (p.ends_with('\r')) {
+                p.remove_suffix(1);
+            }
+            parts.push_back(p);
+        }
+        if (line.substr(delimiter.size()).starts_with("--")) {
+            return parts;
+        }
+        part = body;
+    }
+    throw invalid("The batch request ends before its closing boundary");
+}
+
+static sstring batch_reply_part(reply& rep) {
+    rep.set_version("1.1");
+    auto s = rep.response_line();
+    for (auto& [name, value] : rep._headers) {
+        s += fmt::format("{}: {}\r\n", name, value);
+    }
+    s += fmt::format("Content-Length: {}\r\n\r\n", rep._content.size());
+    s += rep._content;
+    return s;
+}
+
+//
 // Handlers
 //
 
@@ -530,12 +641,17 @@ public:
 
 class gcs_facade final : public facade {
     storage_service& _storage;
+    // Where the calls of a batch request go.
+    httpd::routes* _routes = nullptr;
 
 public:
     explicit gcs_facade(storage_service& s) : _storage(s) {}
 
     void set_routes(httpd::routes& r) override {
         using enum httpd::operation_type;
+
+        _routes = &r;
+        r.put(POST, "/batch/storage/v1", handler(&gcs_facade::batch));
 
         r.put(GET, "/storage/v1/b", handler(&gcs_facade::list_buckets));
         r.put(POST, "/storage/v1/b", handler(&gcs_facade::insert_bucket));
@@ -1163,6 +1279,87 @@ private:
         }
         co_await _storage.abort_session(bucket_param(req), upload_name(req, {}), id);
         co_return empty_reply(std::move(rep), static_cast<status>(client_closed_request));
+    }
+
+    // Batches
+
+    future<std::unique_ptr<reply>> batch(request& req, std::unique_ptr<reply> rep) {
+        auto content_type = req.get_header("Content-Type");
+        auto boundary = mixed_boundary(content_type);
+        if (!boundary) {
+            throw invalid("A batch request must be multipart/mixed, with a boundary");
+        }
+        auto body = co_await util::read_entire_stream_contiguous(*req.content_stream);
+        auto parts = multipart_parts(body, *boundary);
+        if (parts.empty() || parts.size() > max_batch_calls) {
+            throw invalid(fmt::format("A batch request must have 1 to {} calls", max_batch_calls));
+        }
+        static thread_local std::mt19937_64 random{std::random_device{}()};
+        auto reply_boundary = fmt::format("batch_{:016x}", random());
+        sstring out;
+        for (auto part : parts) {
+            sstring content_id;
+            for (auto& [name, value] : next_headers(part)) {
+                if (iequals(name, "Content-ID")) {
+                    content_id = value;
+                }
+            }
+            out += fmt::format("--{}\r\nContent-Type: application/http\r\n", reply_boundary);
+            if (!content_id.empty()) {
+                auto id = std::string_view(content_id);
+                if (id.size() >= 2 && id.front() == '<' && id.back() == '>') {
+                    id = id.substr(1, id.size() - 2);
+                }
+                out += fmt::format("Content-ID: <response-{}>\r\n", id);
+            }
+            out += "\r\n";
+            out += batch_reply_part(*co_await batch_call(req, part));
+            out += "\r\n";
+        }
+        out += fmt::format("--{}--\r\n", reply_boundary);
+        rep->_content = std::move(out);
+        rep->_headers["Content-Type"] = fmt::format("multipart/mixed; boundary={}", reply_boundary);
+        co_return std::move(rep);
+    }
+
+    // Runs one call of a batch request: an HTTP request without the scheme
+    // and host, or with those of the batch request.
+    future<std::unique_ptr<reply>> batch_call(const request& batch, std::string_view call) {
+        auto request_line = next_line(call);
+        auto sp1 = request_line.find(' ');
+        auto sp2 = request_line.find(' ', sp1 == std::string_view::npos ? sp1 : sp1 + 1);
+        if (sp2 == std::string_view::npos) {
+            co_return error_reply(invalid(fmt::format("Invalid request line in a batch request: {}", request_line)));
+        }
+        auto inner = std::make_unique<request>();
+        inner->_method = sstring(request_line.substr(0, sp1));
+        // The routes take a method they do not know for GET.
+        if (httpd::type2str(httpd::str2type(inner->_method)) != inner->_method) {
+            co_return error_reply(invalid(fmt::format("Invalid method in a batch request: {}", inner->_method)));
+        }
+        inner->_version = "1.1";
+        inner->protocol_name = batch.protocol_name;
+        for (auto& [name, value] : next_headers(call)) {
+            inner->_headers[name] = value;
+        }
+        if (!inner->_headers.contains("Host")) {
+            inner->_headers["Host"] = batch.get_header("Host");
+        }
+        auto uri = request_line.substr(sp1 + 1, sp2 - sp1 - 1);
+        if (auto scheme = uri.find("://"); scheme != std::string_view::npos) {
+            auto path = uri.find('/', scheme + 3);
+            uri = path == std::string_view::npos ? "/" : uri.substr(path);
+        }
+        inner->_url = sstring(uri);
+        auto path = inner->parse_query_param();
+        // A batch carries JSON API calls only, not media.
+        if (!path.starts_with("/storage/v1/") || inner->get_query_param("alt") == "media") {
+            co_return error_reply(invalid(fmt::format("A batch request cannot carry {} {}", inner->_method, inner->_url)));
+        }
+        auto in = util::as_input_stream(temporary_buffer<char>(call.data(), call.size()));
+        inner->content_stream = &in;
+        inner->content_length = call.size();
+        co_return co_await _routes->handle(path, std::move(inner), std::make_unique<reply>());
     }
 };
 

@@ -142,6 +142,17 @@ A source's `generation` other than its current one gives `notFound`, and its
 `destination` resource, only `metadata` is used. The object has a CRC32C,
 combined from the sources', and no MD5.
 
+## Batches
+
+`POST /batch/storage/v1` runs up to 100 calls of the JSON API, given as the
+`application/http` parts of a `multipart/mixed` body. The calls run one
+after another, in order, and the reply has a part for each, with the
+`Content-ID` of its call prefixed by `response-`. A call may give the
+scheme and host in its request line or leave them out. A call of
+`/upload`, `/download` or `alt=media` gets an `invalid` reply of its own;
+a body that does not parse, or has no calls or more than 100, fails the
+whole batch with `invalid`.
+
 ## Not supported yet
 
 - `moveTo`, and copying to another bucket.

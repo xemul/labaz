@@ -396,6 +396,72 @@ def test_list_reply(gcs_url, gcs):
     assert error_of(requests.get(f"{gcs_url}/storage/v1/b/bkt/o", params={"pageToken": "!"})) == (400, "invalid")
 
 
+# Batches
+
+def test_batch(gcs):
+    bucket = gcs.bucket("bkt")
+    for k in ["a", "b", "c"]:
+        bucket.blob(k).upload_from_string(k.encode())
+    with gcs.batch():
+        bucket.delete_blobs(["a", "b"])
+    assert [b.name for b in gcs.list_blobs("bkt")] == ["c"]
+    with gcs.batch(raise_exception=False) as batch:
+        bucket.blob("c").delete()
+        bucket.blob("nosuch").delete()
+    assert [r.status_code for r in batch._responses] == [204, 404]
+    with pytest.raises(gexc.NotFound):
+        with gcs.batch():
+            bucket.blob("nosuch").delete()
+
+
+def batch_body(boundary: str, calls: list[str]) -> str:
+    parts = [f"--{boundary}\r\nContent-Type: application/http\r\nContent-ID: <{i}>\r\n\r\n{c}\r\n"
+             for i, c in enumerate(calls)]
+    return "".join(parts) + f"--{boundary}--\r\n"
+
+
+def test_batch_wire(gcs_url, gcs):
+    """The calls of a batch are answered in order, each with the Content-ID
+    of its call; a call of media, or of an unknown method, is refused
+    alone."""
+    gcs.bucket("bkt").blob("k").upload_from_string(b"x")
+    calls = [
+        "GET /storage/v1/b/bkt/o/k HTTP/1.1\r\n\r\n",
+        f"GET {gcs_url}/storage/v1/b/bkt/o/k?alt=media HTTP/1.1\r\n\r\n",
+        "DELETE /storage/v1/b/bkt/o/k HTTP/1.1\r\n\r\n",
+        "FOO /storage/v1/b/bkt HTTP/1.1\r\n\r\n",
+    ]
+    r = requests.post(f"{gcs_url}/batch/storage/v1", data=batch_body("xyz", calls),
+                      headers={"Content-Type": 'multipart/mixed; boundary="xyz"'})
+    assert r.status_code == 200
+    content_type, boundary = r.headers["Content-Type"].split("; boundary=")
+    assert content_type == "multipart/mixed"
+    parts = r.text.split(f"--{boundary}")
+    assert parts[0] == "" and parts[-1] == "--\r\n"
+    replies = []
+    for part in parts[1:-1]:
+        head, call_reply = part.split("\r\n\r\n", 1)
+        status_line, call_head = call_reply.split("\r\n", 1)
+        replies.append((head.split("Content-ID: ")[1], status_line, call_head.split("\r\n\r\n", 1)[1]))
+    assert [(cid, status) for cid, status, _ in replies] == [
+        ("<response-0>", "HTTP/1.1 200 OK"), ("<response-1>", "HTTP/1.1 400 Bad Request"),
+        ("<response-2>", "HTTP/1.1 204 No Content"), ("<response-3>", "HTTP/1.1 400 Bad Request")]
+    assert '"name":"k"' in replies[0][2]
+    assert not gcs.bucket("bkt").blob("k").exists()
+
+
+@pytest.mark.parametrize("content_type, body", [
+    ("application/json", "{}"),
+    ("multipart/mixed", batch_body("xyz", ["GET /storage/v1/b/bkt HTTP/1.1\r\n\r\n"])),
+    ("multipart/mixed; boundary=xyz", batch_body("xyz", [])),
+    ("multipart/mixed; boundary=xyz", "--xyz\r\n\r\nGET /storage/v1/b/bkt HTTP/1.1\r\n\r\n\r\n"),
+    ("multipart/mixed; boundary=xyz", batch_body("xyz", ["GET /storage/v1/b/bkt HTTP/1.1\r\n\r\n"] * 101)),
+])
+def test_batch_errors(gcs_url, gcs, content_type, body):
+    r = requests.post(f"{gcs_url}/batch/storage/v1", data=body, headers={"Content-Type": content_type})
+    assert error_of(r) == (400, "invalid")
+
+
 # The wire
 
 @pytest.mark.parametrize("method, path, params, body", [
