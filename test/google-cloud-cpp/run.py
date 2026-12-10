@@ -113,7 +113,13 @@ def run_program(args, program: Path, excluded: list[str], home: Path) -> dict:
     labaz, url = start_labaz(args.labaz, workdir, args.labaz_arg)
     try:
         for bucket in BUCKETS.values():
-            requests.post(f"{url}/storage/v1/b", params={"project": PROJECT}, json={"name": bucket}).raise_for_status()
+            # Retried, as a --labaz-arg can turn the fault fuzzer on, which
+            # fails a POST before it is carried out.
+            for _ in range(10):
+                r = requests.post(f"{url}/storage/v1/b", params={"project": PROJECT}, json={"name": bucket})
+                if r.status_code not in (408, 429) and r.status_code < 500:
+                    break
+            r.raise_for_status()
         env = {
             **os.environ,
             **BUCKETS,

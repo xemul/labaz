@@ -7,6 +7,7 @@
 
 #include "s3/s3_facade.hh"
 
+#include <array>
 #include <charconv>
 #include <ctime>
 #include <ranges>
@@ -79,6 +80,51 @@ public:
     status get_status() const noexcept { return _status; }
     const sstring& code() const noexcept { return _code; }
 };
+
+// Error codes that S3 clients retry without acting on them first, by the
+// status they come with; an injected error with a variant picks one of its
+// status's. ExpiredToken, RequestExpired and RequestTimeTooSkewed are not
+// among them: a client retries those only after it has new credentials or
+// signs again.
+static constexpr std::array internal_codes = {
+    "InternalError", "InternalFailure", "InternalFailureException", "InternalServerError",
+};
+static constexpr std::array unavailable_codes = {
+    "SlowDown", "SlowDownException", "ServiceUnavailable", "ServiceUnavailableException",
+    "Throttling", "ThrottlingException", "ThrottledException", "RequestThrottled", "RequestThrottledException",
+};
+
+static s3_error to_s3_error(const injected_error& e) {
+    if (!e.code().empty()) {
+        return s3_error(e.status(), e.code(), e.what());
+    }
+    if (e.variant()) {
+        if (e.status() == 503) {
+            return s3_error(e.status(), unavailable_codes[e.variant() % unavailable_codes.size()], e.what());
+        }
+        return s3_error(e.status(), internal_codes[e.variant() % internal_codes.size()], e.what());
+    }
+    switch (e.status()) {
+    case 400: return s3_error(e.status(), "InvalidRequest", e.what());
+    case 403: return s3_error(e.status(), "AccessDenied", e.what());
+    case 404: return s3_error(e.status(), "NoSuchKey", e.what());
+    case 408: return s3_error(e.status(), "RequestTimeout", e.what());
+    case 429:
+    case 503: return s3_error(e.status(), "SlowDown", e.what());
+    case 501: return s3_error(e.status(), "NotImplemented", e.what());
+    default: return s3_error(e.status(), "InternalError", e.what());
+    }
+}
+
+// Whether S3 may report the request's failure in a 200 reply: it may for
+// CopyObject, UploadPart(Copy) and CompleteMultipartUpload, as it sends the
+// status before it knows how they end.
+static bool may_fail_in_200(const request& req) {
+    if (req._method == "PUT") {
+        return req._headers.contains("x-amz-copy-source");
+    }
+    return req._method == "POST" && req.has_query_param("uploadId");
+}
 
 static s3_error not_implemented(std::string_view what) {
     return s3_error(status::not_implemented, "NotImplemented",
@@ -1082,6 +1128,18 @@ static std::optional<sstring> authenticate(const request& req, const auth_config
                        "The request signature we calculated does not match the signature you provided. "
                        "Check your key and signing method.");
     }
+    auto signed_names = split(auth.signed_headers, ";");
+    for (auto& [name, value] : req._headers) {
+        std::string lower(name);
+        std::ranges::transform(lower, lower.begin(), [] (char c) { return std::tolower(c); });
+        // x-amz-content-sha256 is the canonical request's payload field,
+        // so it is covered whether it is listed or not.
+        bool must_sign = lower == "host" || lower == "content-md5"
+            || (lower.starts_with("x-amz-") && lower != "x-amz-content-sha256");
+        if (must_sign && std::ranges::find(signed_names, lower) == signed_names.end()) {
+            throw s3_error(status::forbidden, "AccessDenied", "There were headers present in the request which were not signed");
+        }
+    }
     return body_hash;
 }
 
@@ -1089,16 +1147,21 @@ static std::optional<sstring> authenticate(const request& req, const auth_config
 // Handlers
 //
 
+class mock_policy_handler;
+
 // Authenticates and runs a request, and renders errors as S3 error replies.
 class s3_handler final : public httpd::handler_base {
+    friend class mock_policy_handler;
 public:
     using func_type = std::function<future<std::unique_ptr<reply>>(request&, std::unique_ptr<reply>)>;
 
 private:
     func_type _func;
     const auth_config& _auth;
+    fault_injector& _faults;
 
-    static std::unique_ptr<reply> error_reply(const request& req, const s3_error& e, const sstring& id) {
+    static std::unique_ptr<reply> error_reply(const request& req, const s3_error& e, const sstring& id,
+                                              bool in_200 = false) {
         xml_writer w;
         w.open("Error")
             .element("Code", e.code())
@@ -1106,7 +1169,7 @@ private:
             .element("Resource", url_path(req))
             .element("RequestId", id)
             .close("Error");
-        auto rep = xml_reply(std::make_unique<reply>(), w, e.get_status());
+        auto rep = xml_reply(std::make_unique<reply>(), w, in_200 ? status::ok : e.get_status());
         rep->add_header("x-amz-request-id", id);
         // This reply replaces the one the server set up for the request.
         if (req._method == "HEAD") {
@@ -1132,7 +1195,9 @@ private:
                     req->content_stream = &*signed_body;
                 }
             }
-            auto ret = co_await _func(*req, std::move(rep));
+            auto t = _faults.target(*req, "s3", fault_param(*req, "bucket"), fault_param(*req, "key"));
+            auto ret = co_await _faults.run(std::move(t), *req, std::move(rep),
+                    [this] (request& req, std::unique_ptr<reply> rep) { return _func(req, std::move(rep)); });
             ret->add_header("x-amz-request-id", id);
             co_return ret;
         } catch (...) {
@@ -1142,6 +1207,8 @@ private:
             std::rethrow_exception(ex);
         } catch (const s3_error& e) {
             co_return error_reply(*req, e, id);
+        } catch (const injected_error& e) {
+            co_return error_reply(*req, to_s3_error(e), id, e.in_200() && may_fail_in_200(*req));
         } catch (const storage_error& e) {
             co_return error_reply(*req, to_s3_error(e), id);
         } catch (const checksum_mismatch& e) {
@@ -1155,7 +1222,8 @@ private:
     }
 
 public:
-    s3_handler(func_type func, const auth_config& auth) : _func(std::move(func)), _auth(auth) {}
+    s3_handler(func_type func, const auth_config& auth, fault_injector& faults)
+        : _func(std::move(func)), _auth(auth), _faults(faults) {}
 
     future<std::unique_ptr<reply>> handle(const sstring&, std::unique_ptr<request> req, std::unique_ptr<reply> rep) override {
         auto id = next_request_id();
@@ -1166,17 +1234,96 @@ public:
     }
 };
 
+// Arms faults as ScyllaDB's S3 mock server (test/pylib/s3_server_mock.py)
+// does, so that the tests written against it run against Labaz: a
+// PUT /?Key=/<bucket>/<key>&Policy=<n> sets the object's policy, which
+// replaces the one it had. The policies, and what they fail:
+//
+//   0  success: nothing
+//   1  retryable failure, once: CompleteMultipartUpload with an
+//      InternalError in a 200 reply, and the key in a DeleteObjects
+//   2  non-retryable failure, always: CompleteMultipartUpload with an
+//      InvalidAction in a 200 reply, AbortMultipartUpload with a 404, and
+//      the key in a DeleteObjects with AccessDenied
+//   3  retryable failure, always: as 1
+//
+// Unauthenticated, as the control path is.
+class mock_policy_handler final : public httpd::handler_base {
+    fault_injector& _faults;
+
+    static constexpr auto internal_error_message = "We encountered an internal error. Please try again.";
+
+    // The messages are the mock's, which tests compare.
+    static std::vector<fault_injector::rule> rules_of(const sstring& bucket, const sstring& key, int policy) {
+        using rule = fault_injector::rule;
+        std::optional<uint64_t> count = policy == 1 ? std::optional<uint64_t>(1) : std::nullopt;
+        auto make = [&] (fault_point p, std::optional<sstring> method, std::optional<sstring> query,
+                         int status, sstring code, sstring message) {
+            rule r;
+            r.point = p;
+            r.facade = "s3";
+            r.method = std::move(method);
+            r.bucket = bucket;
+            r.key = key;
+            r.query = std::move(query);
+            r.what.status = status;
+            r.what.code = std::move(code);
+            r.what.message = std::move(message);
+            r.what.in_200 = true;
+            r.remaining = count;
+            return r;
+        };
+        switch (policy) {
+        case 1:
+        case 3:
+            return {
+                make(fault_point::request, "POST", "uploadId", 500, "InternalError", internal_error_message),
+                make(fault_point::s3_delete_key, std::nullopt, std::nullopt, 500, "InternalError", internal_error_message),
+            };
+        case 2:
+            return {
+                make(fault_point::request, "POST", "uploadId", 400, "InvalidAction", "Something went terribly wrong"),
+                make(fault_point::request, "DELETE", "uploadId", 404, "NoSuchUpload", "The specified upload does not exist."),
+                make(fault_point::s3_delete_key, std::nullopt, std::nullopt, 403, "AccessDenied", "Access Denied"),
+            };
+        default:
+            return {};
+        }
+    }
+
+public:
+    explicit mock_policy_handler(fault_injector& faults) : _faults(faults) {}
+
+    future<std::unique_ptr<reply>> handle(const sstring&, std::unique_ptr<request> req, std::unique_ptr<reply> rep) override {
+        auto path = req->get_query_param("Key");
+        auto policy = req->get_query_param("Policy");
+        auto slash = path.find('/', 1);
+        if (!path.starts_with("/") || slash == sstring::npos || slash + 1 == path.size()
+                || policy.size() != 1 || policy[0] < '0' || policy[0] > '3') {
+            co_return s3_handler::error_reply(*req, s3_error(status::bad_request, "InvalidArgument",
+                    "Expected Key=/<bucket>/<key> and Policy=0..3"), sstring(fmt::to_string(next_request_id())));
+        }
+        auto bucket = path.substr(1, slash - 1);
+        auto key = path.substr(slash + 1);
+        co_await _faults.set_group(sstring(fmt::format("s3-mock:{}", path)), rules_of(bucket, key, policy[0] - '0'));
+        co_return empty_reply(std::move(rep), status::ok);
+    }
+};
+
 class s3_facade final : public facade {
     storage_service& _storage;
     auth_config _auth;
+    fault_injector& _faults;
 
 public:
-    s3_facade(storage_service& s, auth_config auth) : _storage(s), _auth(std::move(auth)) {}
+    s3_facade(storage_service& s, auth_config auth, fault_injector& faults)
+        : _storage(s), _auth(std::move(auth)), _faults(faults) {}
 
     void set_routes(httpd::routes& r) override {
         using enum httpd::operation_type;
 
         r.put(GET, "/", handler(&s3_facade::list_buckets));
+        r.put(PUT, "/", new mock_policy_handler(_faults));
 
         // Bucket rules go first: an object rule would match a bare bucket
         // path too, with an empty key.
@@ -1199,7 +1346,7 @@ private:
     s3_handler* handler(method m) {
         return new s3_handler([this, m] (request& req, std::unique_ptr<reply> rep) {
             return (this->*m)(req, std::move(rep));
-        }, _auth);
+        }, _auth, _faults);
     }
 
     httpd::match_rule* bucket_rule(method m) {
@@ -1311,6 +1458,10 @@ private:
                                                const std::optional<sstring>& if_match) {
         try {
             check_key(key);
+            if (auto f = co_await _faults.take(fault_point::s3_delete_key,
+                                               fault_target{.facade = "s3", .method = "DELETE", .bucket = bucket, .key = key})) {
+                co_return to_s3_error(f->error());
+            }
             if (auto pre = co_await delete_precondition(bucket, key, if_match)) {
                 co_await _storage.delete_object(bucket, key, *pre);
             }
@@ -1505,8 +1656,9 @@ private:
         add_object_headers(*rep, req, r.info, !range);
         // The storage resolved the range already, so this does not throw.
         auto length = set_range(*rep, range, r.info.size);
-        rep->write_body(default_object_type, length, [data = std::move(r.data), bucket = std::move(bucket), key = std::move(key)] (output_stream<char>& out) mutable {
-            return send_data(s3log, std::move(data), out, std::move(bucket), std::move(key));
+        auto limit = co_await _faults.take_truncation(req, length);
+        rep->write_body(default_object_type, length, [limit, data = std::move(r.data), bucket = std::move(bucket), key = std::move(key)] (output_stream<char>& out) mutable {
+            return send_data(s3log, limit, std::move(data), out, std::move(bucket), std::move(key));
         });
         co_return std::move(rep);
     }
@@ -2070,7 +2222,7 @@ facade_type make_facade_type() {
                 ("s3-region", bpo::value<std::string>(),
                     "The region that requests must be signed for; any if not given");
         },
-        .make = [] (const bpo::variables_map& opts, storage_service& s) -> std::unique_ptr<facade> {
+        .make = [] (const bpo::variables_map& opts, storage_service& s, fault_injector& f) -> std::unique_ptr<facade> {
             auth_config auth;
             if (opts.contains("s3-key")) {
                 for (auto& k : opts["s3-key"].as<std::vector<std::string>>()) {
@@ -2084,7 +2236,7 @@ facade_type make_facade_type() {
             if (opts.contains("s3-region")) {
                 auth.region = opts["s3-region"].as<std::string>();
             }
-            return std::make_unique<s3_facade>(s, std::move(auth));
+            return std::make_unique<s3_facade>(s, std::move(auth), f);
         },
     };
 }

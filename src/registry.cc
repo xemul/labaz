@@ -56,8 +56,8 @@ storage_service::storage_service(const backend_type& type, const boost::program_
 }
 
 facade_service::facade_service(const facade_type& type, const boost::program_options::variables_map& opts,
-                               storage_service& storage)
-    : _impl(type.make(opts, storage))
+                               storage_service& storage, fault_injector& faults)
+    : _impl(type.make(opts, storage, faults))
 {}
 
 future<> facade_service::stop() {

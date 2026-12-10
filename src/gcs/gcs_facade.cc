@@ -63,12 +63,34 @@ static const std::set<checksum_algorithm> object_checksums_kept = {checksum_algo
 class gcs_error : public std::runtime_error {
     status _status;
     sstring _reason;
+    sstring _domain;
 public:
-    gcs_error(int st, sstring reason, const std::string& msg)
-        : std::runtime_error(msg), _status(static_cast<status>(st)), _reason(std::move(reason)) {}
+    gcs_error(int st, sstring reason, const std::string& msg, sstring domain = "global")
+        : std::runtime_error(msg), _status(static_cast<status>(st)), _reason(std::move(reason)), _domain(std::move(domain)) {}
     status get_status() const noexcept { return _status; }
     const sstring& reason() const noexcept { return _reason; }
+    const sstring& domain() const noexcept { return _domain; }
 };
+
+// The reason GCS gives for an error of the status.
+static sstring reason_of(int st) {
+    switch (st) {
+    case 400: return "invalid";
+    case 401: return "required";
+    case 403: return "forbidden";
+    case 404: return "notFound";
+    case 408: return "uploadBrokenConnection";
+    case 409: return "conflict";
+    case 412: return "conditionNotMet";
+    case 429: return "rateLimitExceeded";
+    default: return "backendError";
+    }
+}
+
+static gcs_error to_gcs_error(const injected_error& e) {
+    return gcs_error(e.status(), e.code().empty() ? reason_of(e.status()) : e.code(), e.what(),
+                     e.status() == 429 ? "usageLimits" : "global");
+}
 
 static gcs_error invalid(const std::string& msg) {
     return gcs_error(400, "invalid", msg);
@@ -244,7 +266,9 @@ static void select_fields(reply& rep, const field_mask& m) {
 }
 
 static std::unique_ptr<reply> error_reply(const gcs_error& e) {
-    if (e.get_status() == static_cast<status>(304)) {
+    // GCS sends 502 and 504 without a JSON document.
+    if (e.get_status() == static_cast<status>(304) || e.get_status() == static_cast<status>(502)
+            || e.get_status() == static_cast<status>(504)) {
         return empty_reply(std::make_unique<reply>(), e.get_status());
     }
     return json_reply(std::make_unique<reply>(), [&] (json_writer& w) {
@@ -257,7 +281,7 @@ static std::unique_ptr<reply> error_reply(const gcs_error& e) {
         w.StartArray();
         w.StartObject();
         field(w, "message", e.what());
-        field(w, "domain", "global");
+        field(w, "domain", e.domain());
         field(w, "reason", e.reason());
         w.EndObject();
         w.EndArray();
@@ -748,6 +772,7 @@ public:
 
 private:
     func_type _func;
+    fault_injector& _faults;
 
     future<std::unique_ptr<reply>> run(std::unique_ptr<request>& req, std::unique_ptr<reply> rep) {
         std::exception_ptr ex;
@@ -755,7 +780,11 @@ private:
             // Parsed first, so that a bad one fails the request before it
             // changes anything.
             auto fields = fields_param(*req);
-            auto r = co_await _func(*req, std::move(rep));
+            auto name = fault_param(*req, "object");
+            auto t = _faults.target(*req, "gcs", fault_param(*req, "bucket"),
+                                    name.empty() ? req->get_query_param("name") : name);
+            auto r = co_await _faults.run(std::move(t), *req, std::move(rep),
+                    [this] (request& req, std::unique_ptr<reply> rep) { return _func(req, std::move(rep)); });
             if (fields) {
                 select_fields(*r, *fields);
             }
@@ -767,6 +796,8 @@ private:
             std::rethrow_exception(ex);
         } catch (const gcs_error& e) {
             co_return error_reply(e);
+        } catch (const injected_error& e) {
+            co_return error_reply(to_gcs_error(e));
         } catch (const storage_error& e) {
             auto name = req->get_path_param("object");
             co_return error_reply(to_gcs_error(e, bucket_param(*req), name.empty() ? req->get_query_param("name") : name));
@@ -779,7 +810,7 @@ private:
     }
 
 public:
-    explicit gcs_handler(func_type func) : _func(std::move(func)) {}
+    gcs_handler(func_type func, fault_injector& faults) : _func(std::move(func)), _faults(faults) {}
 
     future<std::unique_ptr<reply>> handle(const sstring&, std::unique_ptr<request> req, std::unique_ptr<reply> rep) override {
         return run_traced(gcslog, next_request_id(), std::move(req), std::move(rep),
@@ -791,9 +822,10 @@ public:
 
 class gcs_facade final : public facade {
     storage_service& _storage;
+    fault_injector& _faults;
 
 public:
-    explicit gcs_facade(storage_service& s) : _storage(s) {}
+    gcs_facade(storage_service& s, fault_injector& faults) : _storage(s), _faults(faults) {}
 
     void set_routes(httpd::routes& r) override {
         using enum httpd::operation_type;
@@ -827,7 +859,7 @@ private:
     gcs_handler* handler(method m) {
         return new gcs_handler([this, m] (request& req, std::unique_ptr<reply> rep) {
             return (this->*m)(req, std::move(rep));
-        });
+        }, _faults);
     }
 
     // <prefix>/{bucket}
@@ -1053,8 +1085,9 @@ private:
             }
             rep->set_status(status::ok);
         }
-        rep->write_body(sstring(object_content_type), length, [data = std::move(r.data), bucket = std::move(bucket), name = std::move(name)] (output_stream<char>& out) mutable {
-            return send_data(gcslog, std::move(data), out, std::move(bucket), std::move(name));
+        auto limit = co_await _faults.take_truncation(req, length);
+        rep->write_body(sstring(object_content_type), length, [limit, data = std::move(r.data), bucket = std::move(bucket), name = std::move(name)] (output_stream<char>& out) mutable {
+            return send_data(gcslog, limit, std::move(data), out, std::move(bucket), std::move(name));
         });
         co_return std::move(rep);
     }
@@ -1423,6 +1456,14 @@ private:
         }
         unsigned parts = session.parts.size();
         auto expected = resumable_checksums(req);
+        auto target = fault_target{.facade = "gcs", .method = req._method, .bucket = bucket, .key = name};
+        // Resume Incomplete, reporting `held` bytes.
+        auto incomplete = [&rep] (uint64_t held) {
+            if (held) {
+                rep->add_header("Range", sstring(fmt::format("bytes=0-{}", held - 1)));
+            }
+            return empty_reply(std::move(rep), status::permanent_redirect);
+        };
 
         if (cr.first) {
             if (*cr.first != held) {
@@ -1432,18 +1473,31 @@ private:
             if (!last && length % chunk_granularity) {
                 throw invalid(fmt::format("A chunk but the last must be a multiple of {} bytes", chunk_granularity));
             }
+            target.offset = *cr.first;
+            if (auto f = co_await _faults.take(fault_point::gcs_chunk, target)) {
+                // Read, so that the client gets the reply rather than a
+                // closed connection.
+                co_await util::skip_entire_stream(*req.content_stream);
+                if (f->action != fault_action::unacknowledged) {
+                    throw f->error();
+                }
+                // As if the chunk did not reach the storage: the client is
+                // told what the upload held before it, and sends it again.
+                co_return incomplete(f->held.value_or(held));
+            }
             session.parts.push_back(co_await _storage.write_part(bucket, name, id, ++parts, *req.content_stream));
             held += length;
+        } else if (!cr.total) {
+            // A status query: a fault may answer it with what it likes.
+            if (auto f = co_await _faults.take(fault_point::gcs_status, target)) {
+                co_return incomplete(*f->held);
+            }
         }
         if (!cr.total || *cr.total != held) {
             if (cr.total && !cr.first) {
                 throw invalid(fmt::format("The upload is {} bytes, not {}", held, *cr.total));
             }
-            // Resume Incomplete
-            if (held) {
-                rep->add_header("Range", sstring(fmt::format("bytes=0-{}", held - 1)));
-            }
-            co_return empty_reply(std::move(rep), status::permanent_redirect);
+            co_return incomplete(held);
         }
         if (!expected.empty()) {
             session = co_await _storage.describe_session(bucket, name, id);
@@ -1478,8 +1532,8 @@ facade_type make_facade_type() {
         .name = "gcs",
         .description = "The Google Cloud Storage JSON API; see docs/gcs-protocol.md for what is supported",
         .add_options = [] (bpo::options_description&) {},
-        .make = [] (const bpo::variables_map&, storage_service& s) -> std::unique_ptr<facade> {
-            return std::make_unique<gcs_facade>(s);
+        .make = [] (const bpo::variables_map&, storage_service& s, fault_injector& f) -> std::unique_ptr<facade> {
+            return std::make_unique<gcs_facade>(s, f);
         },
     };
 }

@@ -17,6 +17,7 @@
 #include <seastar/core/sstring.hh>
 #include <seastar/http/routes.hh>
 
+#include "faults.hh"
 #include "storage.hh"
 
 namespace labaz {
@@ -39,8 +40,9 @@ struct facade_type {
     sstring name;
     sstring description;
     std::function<void(boost::program_options::options_description&)> add_options;
-    // Called on every shard with that shard's storage.
-    std::function<std::unique_ptr<facade>(const boost::program_options::variables_map&, storage_service&)> make;
+    // Called on every shard with that shard's storage and fault injector.
+    std::function<std::unique_ptr<facade>(const boost::program_options::variables_map&, storage_service&,
+                                          fault_injector&)> make;
 };
 
 const std::vector<facade_type>& facade_types();
@@ -51,7 +53,7 @@ class facade_service {
     std::unique_ptr<facade> _impl;
 public:
     facade_service(const facade_type& type, const boost::program_options::variables_map& opts,
-                   storage_service& storage);
+                   storage_service& storage, fault_injector& faults);
     facade& get() noexcept { return *_impl; }
     future<> stop();
 };

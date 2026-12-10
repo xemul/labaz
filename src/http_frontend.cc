@@ -11,7 +11,8 @@ namespace labaz {
 
 using namespace seastar;
 
-future<> http_frontend::start(http_frontend_config cfg, sharded<facade_service>& facade) {
+future<> http_frontend::start(http_frontend_config cfg, sharded<facade_service>& facade,
+                              sharded<fault_injector>& faults) {
     co_await _servers.start(cfg.name);
 
     std::exception_ptr ex;
@@ -22,9 +23,19 @@ future<> http_frontend::start(http_frontend_config cfg, sharded<facade_service>&
             s.set_content_streaming(true);
             s.set_server_header(sstring("Labaz"));
         });
-        co_await _servers.invoke_on_all([&facade] (httpd::http_server& s) {
+        co_await _servers.invoke_on_all([&facade, &faults] (httpd::http_server& s) {
+            faults.local().set_routes(s._routes);
             facade.local().get().set_routes(s._routes);
         });
+        if (!cfg.fuzz) {
+            co_await faults.invoke_on_all([&cfg] (fault_injector& f) {
+                for (auto port : {cfg.http_port, cfg.https_port}) {
+                    if (port) {
+                        f.dont_fuzz(socket_address(cfg.address, *port));
+                    }
+                }
+            });
+        }
 
         if (cfg.http_port) {
             socket_address addr(cfg.address, *cfg.http_port);

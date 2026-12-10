@@ -112,11 +112,32 @@ future<std::unique_ptr<http::reply>> run_traced(logger& log, request_id id,
     co_return ret;
 }
 
-future<> send_data(logger& log, input_stream<char> in, output_stream<char>& out, sstring bucket, sstring key) {
+future<> send_data(logger& log, std::optional<uint64_t> limit, input_stream<char> in, output_stream<char>& out,
+        sstring bucket, sstring key) {
     auto start = std::chrono::steady_clock::now();
     std::exception_ptr ex;
     try {
-        co_await copy(in, out);
+        if (!limit) {
+            co_await copy(in, out);
+        } else {
+            uint64_t left = *limit;
+            while (true) {
+                auto buf = co_await in.read_up_to(std::max<uint64_t>(left, 1));
+                if (buf.empty()) {
+                    break;
+                }
+                if (buf.size() > left) {
+                    // More data than the fault lets through: send what it
+                    // does, and fail the reply so that the connection is
+                    // closed under the client.
+                    co_await out.write(buf.get(), left);
+                    co_await out.flush();
+                    throw std::runtime_error(fmt::format("injected fault: data cut short after {} bytes", *limit));
+                }
+                left -= buf.size();
+                co_await out.write(std::move(buf));
+            }
+        }
     } catch (...) {
         ex = std::current_exception();
     }

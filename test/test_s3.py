@@ -15,6 +15,9 @@ import xml.etree.ElementTree as ET
 
 import boto3
 import botocore
+import botocore.auth
+import botocore.awsrequest
+import botocore.credentials
 import pytest
 from botocore.config import Config
 import requests
@@ -1078,6 +1081,35 @@ def test_auth_failures(auth_url):
     after_signing(c, "ListObjectsV2", change)
     expect_error("SignatureDoesNotMatch", 403, c.get_object, Bucket="bkt", Key="a")
     expect_error("SignatureDoesNotMatch", 403, c.list_objects_v2, Bucket="bkt", Prefix="a")
+
+
+@pytest.mark.parametrize("header", ["Content-MD5", "x-amz-meta-a"])
+def test_auth_unsigned_header(auth_url, header):
+    """A header S3 wants signed fails the request when it is sent unsigned,
+    as ScyllaDB's Content-MD5 once was."""
+    c = auth_client(auth_url)
+    after_signing(c, "PutObject", lambda request: request.headers.__setitem__(header, "ndTkYSaMgDT1yFZOFVxnpg=="))
+    expect_error("AccessDenied", 403, c.put_object, Bucket="bkt", Key="k", Body=b"x")
+    assert "Contents" not in s3_client(auth_url).list_objects_v2(Bucket="bkt")
+
+
+def test_auth_unsigned_content_sha256(auth_url):
+    """x-amz-content-sha256 may be left out of SignedHeaders: the signature
+    covers it as the payload's hash, as s3-tests'
+    test_sigv4_without_signed_content_sha256 expects."""
+    class Signer(botocore.auth.S3SigV4Auth):
+        def headers_to_sign(self, request):
+            saved = request.headers["x-amz-content-sha256"]
+            del request.headers["x-amz-content-sha256"]
+            ret = super().headers_to_sign(request)
+            request.headers["x-amz-content-sha256"] = saved
+            return ret
+
+    signer = Signer(botocore.credentials.Credentials("labaz", "labaz"), "s3", "us-east-1")
+    req = botocore.awsrequest.AWSRequest(method="GET", url=f"{auth_url}/bkt")
+    signer.add_auth(req)
+    assert "x-amz-content-sha256" not in req.headers["Authorization"]
+    assert requests.get(req.url, headers=dict(req.headers)).status_code == 200
 
 
 def now_amz() -> str:

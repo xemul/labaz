@@ -21,6 +21,7 @@
 #include <seastar/util/log.hh>
 #include <seastar/util/noncopyable_function.hh>
 
+#include "faults.hh"
 #include "storage.hh"
 
 namespace labaz {
@@ -86,9 +87,10 @@ seastar::future<std::unique_ptr<seastar::http::reply>> run_traced(seastar::logge
         std::unique_ptr<seastar::http::request> req, std::unique_ptr<seastar::http::reply> rep, handler_func run);
 
 /// Sends an object's data into a reply's body, tracing on `log` how that
-/// went; it goes on after the handler has returned the reply.
-seastar::future<> send_data(seastar::logger& log, seastar::input_stream<char> in, seastar::output_stream<char>& out,
-        seastar::sstring bucket, seastar::sstring key);
+/// went; it goes on after the handler has returned the reply. A truncate
+/// fault cuts it short.
+seastar::future<> send_data(seastar::logger& log, std::optional<uint64_t> limit, seastar::input_stream<char> in,
+        seastar::output_stream<char>& out, seastar::sstring bucket, seastar::sstring key);
 
 } // namespace labaz
 

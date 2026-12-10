@@ -19,6 +19,10 @@ makes requests signed for another region fail with
 - The entries of `Authorization` may be separated by commas, spaces or
   both. The signature covers the request's path and query, decoded and
   encoded again as SigV4 does, and the headers it lists.
+- `Host`, `Content-MD5` and every `x-amz-*` header the request carries must
+  be among the signed ones, or it fails with `AccessDenied`, as on AWS.
+  `x-amz-content-sha256` is the exception: the signature covers it as the
+  payload's hash whether it is listed or not.
 - `x-amz-date` must be within 15 minutes of the server's clock
   (`RequestTimeTooSkewed`) and on the date of the credential.
 - `x-amz-content-sha256` is required (`InvalidRequest`). With the SHA-256

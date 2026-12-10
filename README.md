@@ -38,6 +38,8 @@ build/dev/labaz --smp 1 -m 1G \
   `--listen-address` (127.0.0.1). HTTPS ports use `--tls-cert`/`--tls-key`.
 - `--backend <name>` selects the storage; see [docs/backends.md](docs/backends.md).
 - `--help` lists the available facades and backends with their options.
+- Requests can be failed on purpose, by rules or at random, to test
+  clients; see [docs/faults.md](docs/faults.md).
 
 Every object is owned by one shard (`src/sharder.*`). The storage runs the
 calls about an object on that shard, whichever shard received the request,
@@ -98,6 +100,7 @@ The S3 facade is also checked with the AWS SDK's own integration tests, see
 | `src/s3/` | The S3 facade; see [docs/s3-protocol.md](docs/s3-protocol.md) |
 | `src/gcs/` | The GCS facade; see [docs/gcs-protocol.md](docs/gcs-protocol.md) |
 | `src/http_frontend.*` | Per-facade HTTP(S) servers on all shards |
+| `src/faults.*` | Fault injection; see [docs/faults.md](docs/faults.md) |
 | `container/` | The container image |
 
 ## License

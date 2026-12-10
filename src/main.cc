@@ -32,7 +32,7 @@ struct facade_spec {
     labaz::http_frontend_config frontend;
 };
 
-// Parses "<name>[:http=<port>][,https=<port>][,address=<addr>]".
+// Parses "<name>[:http=<port>][,https=<port>][,address=<addr>][,fuzz=on|off]".
 static facade_spec parse_facade_spec(std::string_view spec, const bpo::variables_map& opts) {
     auto colon = spec.find(':');
     auto name = spec.substr(0, colon);
@@ -73,6 +73,11 @@ static facade_spec parse_facade_spec(std::string_view spec, const bpo::variables
             cfg.https_port = parse_port(value);
         } else if (key == "address") {
             cfg.address = net::inet_address(std::string(value));
+        } else if (key == "fuzz") {
+            if (value != "on" && value != "off") {
+                throw std::invalid_argument(fmt::format("fuzz must be on or off, got '{}' in --facade {}", value, spec));
+            }
+            cfg.fuzz = value == "on";
         } else {
             throw std::invalid_argument(fmt::format("unknown parameter '{}' in --facade {}", key, spec));
         }
@@ -80,6 +85,10 @@ static facade_spec parse_facade_spec(std::string_view spec, const bpo::variables
 
     if (!cfg.http_port && !cfg.https_port) {
         throw std::invalid_argument(fmt::format("--facade {} has neither an http nor an https port", spec));
+    }
+    // The listener is told apart by its port, which 0 leaves to the system.
+    if (!cfg.fuzz && (cfg.http_port == 0 || cfg.https_port == 0)) {
+        throw std::invalid_argument(fmt::format("--facade {}: fuzz=off needs a fixed port", spec));
     }
     return ret;
 }
@@ -133,7 +142,7 @@ int main(int ac, char** av) {
 
     app.add_options()
         ("facade", bpo::value<std::vector<std::string>>(),
-            fmt::format("A protocol to serve, as <name>:http=<port>,https=<port>,address=<addr>; "
+            fmt::format("A protocol to serve, as <name>:http=<port>,https=<port>,address=<addr>,fuzz=on|off; "
                         "at least one port is required. Can be repeated. Facades: {}", names_of(labaz::facade_types())).c_str())
         ("backend", bpo::value<std::string>()->default_value("potato"),
             fmt::format("Storage backend. Backends: {}", names_of(labaz::backend_types())).c_str())
@@ -141,6 +150,11 @@ int main(int ac, char** av) {
         ("tls-cert", bpo::value<std::string>(), "PEM certificate (chain) file for HTTPS")
         ("tls-key", bpo::value<std::string>(), "PEM private key file for HTTPS")
         ;
+    {
+        bpo::options_description group("Fault injection options");
+        labaz::fault_injector::add_options(group);
+        app.get_options_description().add(group);
+    }
     for (auto& t : labaz::backend_types()) {
         bpo::options_description group(fmt::format("Backend '{}' options", t.name));
         t.add_options(group);
@@ -186,6 +200,18 @@ int main(int ac, char** av) {
             });
             storage.invoke_on_all([] (labaz::storage_service& s) { return s.start(); }).get();
 
+            sharded<labaz::fault_injector> faults;
+            try {
+                faults.start(std::cref(opts)).get();
+            } catch (const std::invalid_argument& e) {
+                lblog.error("Invalid configuration: {}", e.what());
+                return 2;
+            }
+            auto stop_faults = defer([&faults] () noexcept {
+                faults.stop().get();
+            });
+            faults.invoke_on(0, [] (labaz::fault_injector& f) { return f.start(); }).get();
+
             std::list<sharded<labaz::facade_service>> facades;
             std::list<labaz::http_frontend> frontends;
             auto stop_facades = defer([&] () noexcept {
@@ -202,14 +228,15 @@ int main(int ac, char** av) {
                 auto& facade = facades.emplace_back();
                 try {
                     facade.start(std::cref(*spec.type), std::cref(opts),
-                                 sharded_parameter([&storage] { return std::ref(storage.local()); })).get();
+                                 sharded_parameter([&storage] { return std::ref(storage.local()); }),
+                                 sharded_parameter([&faults] { return std::ref(faults.local()); })).get();
                 } catch (...) {
                     facades.pop_back();
                     throw;
                 }
                 auto& frontend = frontends.emplace_back();
                 try {
-                    frontend.start(spec.frontend, facade).get();
+                    frontend.start(spec.frontend, facade, faults).get();
                 } catch (...) {
                     frontends.pop_back();
                     throw;

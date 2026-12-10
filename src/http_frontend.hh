@@ -29,6 +29,8 @@ struct http_frontend_config {
     // Required when https_port is set. Copied to every shard, which builds
     // its own credentials from it.
     std::optional<seastar::tls::credentials_builder> tls;
+    // Whether the fault fuzzer may fail its requests.
+    bool fuzz = true;
 };
 
 /// The HTTP(S) server of one facade, one instance per shard, all listening
@@ -42,7 +44,8 @@ public:
     /// Starts the servers on all shards, installs the facade's routes and
     /// listens on the configured ports. On failure the servers are stopped
     /// before the error is returned.
-    seastar::future<> start(http_frontend_config cfg, seastar::sharded<facade_service>& facade);
+    seastar::future<> start(http_frontend_config cfg, seastar::sharded<facade_service>& facade,
+                            seastar::sharded<fault_injector>& faults);
 
     /// Stops listening and waits for in-flight connections to finish.
     seastar::future<> stop();
